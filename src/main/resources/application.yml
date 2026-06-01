@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: spring-boot-lambda-http-npe
+
+server:
+  port: 8080
+
+logging:
+  level:
+    root: INFO
+    com.example.lambdanpe: INFO

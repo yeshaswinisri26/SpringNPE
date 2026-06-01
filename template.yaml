@@ -1,0 +1,223 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Spring Boot Java 17 Lambda application exposed through API Gateway HTTP API.
+  Provides /health and /trigger-npe endpoints. /trigger-npe intentionally logs
+  an ERROR and throws NullPointerException for CloudWatch/DevOps Agent testing.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: spring-boot-lambda-http-npe
+    Description: Prefix/name for Lambda, IAM role, API Gateway, and log group.
+
+  JarS3Bucket:
+    Type: String
+    Description: S3 bucket containing the Spring Boot Lambda fat JAR.
+
+  JarS3Key:
+    Type: String
+    Description: S3 key for the Spring Boot Lambda fat JAR.
+    Default: spring-boot-lambda-http-npe-1.0.0.jar
+
+  LambdaMemorySize:
+    Type: Number
+    Default: 1024
+    MinValue: 512
+    MaxValue: 3008
+    Description: Lambda memory size in MB. Spring Boot cold starts need reasonable memory.
+
+  LambdaTimeoutSeconds:
+    Type: Number
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+    Description: Lambda timeout in seconds.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues:
+      - 1
+      - 3
+      - 5
+      - 7
+      - 14
+      - 30
+      - 60
+      - 90
+      - 120
+      - 150
+      - 180
+      - 365
+      - 400
+      - 545
+      - 731
+      - 1096
+      - 1827
+      - 2192
+      - 2557
+      - 2922
+      - 3288
+      - 3653
+    Description: CloudWatch log retention in days.
+
+Resources:
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ApplicationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaWriteLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${ApplicationLogGroup.Arn}:*'
+
+  ApplicationFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - ApplicationLogGroup
+    Properties:
+      FunctionName: !Ref ProjectName
+      Runtime: java17
+      Handler: com.example.lambdanpe.StreamLambdaHandler::handleRequest
+      Role: !GetAtt ApplicationLambdaRole.Arn
+      Code:
+        S3Bucket: !Ref JarS3Bucket
+        S3Key: !Ref JarS3Key
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeoutSeconds
+      Environment:
+        Variables:
+          JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+          SPRING_PROFILES_ACTIVE: lambda
+      Tags:
+        - Key: Application
+          Value: !Ref ProjectName
+        - Key: Purpose
+          Value: DevOpsAgentNpeTest
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${ProjectName}-http-api'
+      ProtocolType: HTTP
+      Description: !Sub 'HTTP API for ${ProjectName} Spring Boot Lambda NPE test app'
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - '*'
+        MaxAge: 300
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      Description: !Sub 'Lambda proxy integration for ${ProjectName}'
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApplicationFunction.Arn
+      PayloadFormatVersion: '1.0'
+      TimeoutInMillis: 29000
+
+  HttpApiRouteHealth:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /health'
+      Target: !Sub 'integrations/${HttpApiIntegration}'
+
+  HttpApiRouteTriggerNpe:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /trigger-npe'
+      Target: !Sub 'integrations/${HttpApiIntegration}'
+
+  HttpApiDefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${HttpApiIntegration}'
+
+  HttpApiDefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        DetailedMetricsEnabled: true
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}
+
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${ProjectName}-http-api'
+      RetentionInDays: !Ref LogRetentionDays
+
+  PermissionForApiGatewayToInvokeLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApplicationFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'
+
+Outputs:
+  FunctionName:
+    Description: Lambda function name.
+    Value: !Ref ApplicationFunction
+
+  ApplicationLogGroupName:
+    Description: Use this value as ExistingApplicationLogGroupName in the DevOps Agent automation stack.
+    Value: !Sub '/aws/lambda/${ProjectName}'
+
+  HttpApiId:
+    Description: API Gateway HTTP API ID.
+    Value: !Ref HttpApi
+
+  HttpApiUrl:
+    Description: API Gateway HTTP API base URL.
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+
+  HealthUrl:
+    Description: Health endpoint.
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/health'
+
+  TriggerNpeUrl:
+    Description: Endpoint that intentionally throws NullPointerException.
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/trigger-npe'
+
+  ApiGatewayAccessLogGroupName:
+    Description: API Gateway access log group.
+    Value: !Sub '/aws/apigateway/${ProjectName}-http-api'
